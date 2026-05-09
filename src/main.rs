@@ -1,6 +1,8 @@
 mod app;
 mod camera;
 mod frame;
+mod handpose;
+mod instrument;
 mod palm;
 mod recorder;
 

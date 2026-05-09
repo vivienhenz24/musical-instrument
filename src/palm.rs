@@ -5,10 +5,11 @@ use opencv::{core, dnn, imgproc, prelude::*};
 const INPUT_SIZE: i32 = 192;
 const SCORE_THRESHOLD: f32 = 0.65;
 const NMS_THRESHOLD: f32 = 0.30;
-const TOP_K: i32 = 2;
+const TOP_K: i32 = 0;
 
 pub struct PalmDetection {
     pub bounds: core::Rect,
+    pub palm_landmarks: Vec<core::Point2f>,
     pub score: f32,
 }
 
@@ -113,13 +114,14 @@ impl PalmDetector {
         let score_values = mat_to_f32_slice(score_output)?;
         let num_anchors = self.anchors.len().min(score_values.len());
         let box_stride = box_values.len() / num_anchors.max(1);
-        if box_stride < 4 || num_anchors == 0 {
+        if box_stride < 18 || num_anchors == 0 {
             return Ok(Vec::new());
         }
 
         let image_scale = INPUT_SIZE as f32 / scale;
         let mut boxes = core::Vector::<core::Rect>::new();
         let mut scores = core::Vector::<f32>::new();
+        let mut landmark_sets: Vec<Vec<core::Point2f>> = Vec::new();
 
         for i in 0..num_anchors {
             let score = sigmoid(score_values[i]);
@@ -144,8 +146,22 @@ impl PalmDetector {
                 continue;
             }
 
+            let mut palm_landmarks = Vec::with_capacity(7);
+            for landmark_idx in 0..7 {
+                let lx =
+                    (box_values[base + 4 + landmark_idx * 2] / INPUT_SIZE as f32 + anchor[0])
+                        * image_scale
+                        - pad_bias[0];
+                let ly =
+                    (box_values[base + 5 + landmark_idx * 2] / INPUT_SIZE as f32 + anchor[1])
+                        * image_scale
+                        - pad_bias[1];
+                palm_landmarks.push(core::Point2f::new(lx, ly));
+            }
+
             boxes.push(rect);
             scores.push(score);
+            landmark_sets.push(palm_landmarks);
         }
 
         if boxes.is_empty() {
@@ -168,6 +184,7 @@ impl PalmDetector {
             let idx = keep_idx as usize;
             detections.push(PalmDetection {
                 bounds: boxes.get(idx)?,
+                palm_landmarks: landmark_sets[idx].clone(),
                 score: scores.get(idx)?,
             });
         }
