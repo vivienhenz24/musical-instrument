@@ -6,7 +6,7 @@ use opencv::{core, highgui, imgproc, prelude::*};
 
 use crate::camera::{CameraConfig, CaptureCommand, CaptureEvent, CaptureWorker};
 use crate::handpose::HandPoseDetector;
-use crate::instrument::{self, Instrument, LEFT_NAMES, RIGHT_NAMES, TIPS, TrackedHand};
+use crate::instrument::{Instrument, LEFT_NAMES, RIGHT_NAMES, TIPS, BENDS, TrackedHand};
 use crate::palm::PalmDetector;
 use crate::recorder::{RecorderCommand, RecorderEvent, RecorderWorker};
 
@@ -16,10 +16,9 @@ const HAND_MODEL: &str = "models/handpose_estimation_mediapipe_2023feb.onnx";
 const OUTPUT_PATH: &str = "recordings/capture.mp4";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-// Re-run palm detection when tracked hand confidence drops below this.
 const REDETECT_CONFIDENCE: f32 = 0.6;
-// When no hands are visible, re-scan at most once every N frames (saves CPU).
-const NO_HAND_REDETECT_INTERVAL: u64 = 15;
+// Re-scan for palms at least every N frames so a second hand entering frame gets picked up.
+const PALM_SCAN_INTERVAL: u64 = 12;
 
 const SKELETON: &[(usize, usize)] = &[
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -30,7 +29,7 @@ const SKELETON: &[(usize, usize)] = &[
     (5, 9), (9, 13), (13, 17),
 ];
 
-// ── Hysteresis debounce per hand (Schmitt-trigger on a counter) ───────────────
+// ── Schmitt-trigger debounce ──────────────────────────────────────────────────
 
 struct FingerTracker {
     counts: [u8; 5],
@@ -38,30 +37,24 @@ struct FingerTracker {
 }
 
 impl FingerTracker {
-    const MAX: u8 = 5;
-    const ON:  u8 = 3; // count must reach 3 to activate
-    const OFF: u8 = 1; // count must fall to 1 to deactivate
+    const MAX: u8 = 3;
+    const ON:  u8 = 2; // 2 consecutive frames to activate
+    const OFF: u8 = 1;
 
     fn new() -> Self { Self { counts: [0; 5], states: [false; 5] } }
 
     fn update(&mut self, raw: [bool; 5]) -> [bool; 5] {
         for i in 0..5 {
-            if raw[i] {
-                self.counts[i] = (self.counts[i] + 1).min(Self::MAX);
-            } else {
-                self.counts[i] = self.counts[i].saturating_sub(1);
-            }
+            if raw[i] { self.counts[i] = (self.counts[i] + 1).min(Self::MAX); }
+            else       { self.counts[i] = self.counts[i].saturating_sub(1); }
+
             if      self.counts[i] >= Self::ON  { self.states[i] = true;  }
             else if self.counts[i] <= Self::OFF { self.states[i] = false; }
-            // between OFF+1 and ON-1: state holds (hysteresis zone)
         }
         self.states
     }
 
-    fn reset(&mut self) {
-        self.counts = [0; 5];
-        self.states = [false; 5];
-    }
+    fn reset(&mut self) { self.counts = [0; 5]; self.states = [false; 5]; }
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -77,10 +70,8 @@ pub struct App {
     last_palm_detect_frame: u64,
     cached_palms: Vec<crate::palm::PalmDetection>,
     last_min_confidence: f32,
-    // Per-hand EMA landmark buffers (None = hand not yet seen)
     right_smooth: Option<Vec<core::Point3f>>,
     left_smooth:  Option<Vec<core::Point3f>>,
-    // Per-hand Schmitt-trigger debounce
     right_tracker: FingerTracker,
     left_tracker:  FingerTracker,
 }
@@ -160,11 +151,13 @@ impl App {
     }
 
     fn detect_hands(&mut self, image: &core::Mat) -> Vec<TrackedHand> {
-        // ── 1. Confidence-based palm re-detection ────────────────────────────
-        let frames_since_detect = self.frame_count.saturating_sub(self.last_palm_detect_frame);
+        // ── 1. Palm re-detection ─────────────────────────────────────────────
+        // Always re-scan on a fixed interval so a second hand entering frame
+        // gets picked up. Also re-scan immediately when confidence drops.
+        let frames_since = self.frame_count.saturating_sub(self.last_palm_detect_frame);
         let should_redetect =
-            self.last_min_confidence < REDETECT_CONFIDENCE
-            || (self.cached_palms.is_empty() && frames_since_detect >= NO_HAND_REDETECT_INTERVAL);
+            frames_since >= PALM_SCAN_INTERVAL
+            || self.last_min_confidence < REDETECT_CONFIDENCE;
 
         if should_redetect {
             self.last_palm_detect_frame = self.frame_count;
@@ -184,53 +177,50 @@ impl App {
 
         for palm in &self.cached_palms {
             match self.hand_detector.infer(image, palm) {
-                Ok(Some(pose)) => {
-                    min_conf = min_conf.min(pose.confidence);
-                    raw_poses.push(pose);
-                }
+                Ok(Some(pose)) => { min_conf = min_conf.min(pose.confidence); raw_poses.push(pose); }
                 Ok(None) => { min_conf = 0.0; }
                 Err(e) => eprintln!("[detect] hand error: {e}"),
             }
         }
         self.last_min_confidence = min_conf;
 
-        // ── 3. Smooth + debounce per hand ────────────────────────────────────
+        // ── 3. Smooth → angle check → debounce ──────────────────────────────
         let mut tracked = Vec::with_capacity(raw_poses.len());
         let mut saw_right = false;
         let mut saw_left  = false;
 
         for mut pose in raw_poses {
             let is_right = pose.handedness > 0.5;
+            let smooth   = if is_right { &mut self.right_smooth  } else { &mut self.left_smooth  };
+            let tracker  = if is_right { &mut self.right_tracker } else { &mut self.left_tracker };
 
-            // EMA on screen_landmarks (α = 0.6 new, 0.4 old)
-            let buf = if is_right { &mut self.right_smooth } else { &mut self.left_smooth };
-            if let Some(prev) = buf.as_ref() {
+            // EMA on screen landmarks
+            if let Some(prev) = smooth.as_ref() {
                 for (cur, p) in pose.screen_landmarks.iter_mut().zip(prev.iter()) {
                     cur.x = 0.6 * cur.x + 0.4 * p.x;
                     cur.y = 0.6 * cur.y + 0.4 * p.y;
                     cur.z = 0.6 * cur.z + 0.4 * p.z;
                 }
             }
-            *buf = Some(pose.screen_landmarks.clone());
+            *smooth = Some(pose.screen_landmarks.clone());
 
-            // Angle-based check on world_landmarks (rotation-invariant)
-            let raw_ext = instrument::finger_extended_world(&pose.world_landmarks);
+            // Finger is "up/open" when tip.y < bend.y (tip above mid-joint in screen space).
+            // Finger is "down/held" when tip has curled below the mid-joint.
+            let lms = &pose.screen_landmarks;
+            let bent: [bool; 5] = std::array::from_fn(|i| lms[TIPS[i]].y >= lms[BENDS[i]].y);
 
-            // Hysteresis debounce
-            let tracker = if is_right { &mut self.right_tracker } else { &mut self.left_tracker };
-            let extended = tracker.update(raw_ext);
+            // Debounce the held state
+            let held = tracker.update(bent);
 
             if is_right { saw_right = true; } else { saw_left = true; }
 
             tracked.push(TrackedHand {
                 handedness: pose.handedness,
                 screen_landmarks: pose.screen_landmarks,
-                world_landmarks: pose.world_landmarks,
-                extended,
+                held,
             });
         }
 
-        // Reset state for any hand that left the frame
         if !saw_right { self.right_tracker.reset(); self.right_smooth = None; }
         if !saw_left  { self.left_tracker.reset();  self.left_smooth  = None; }
 
@@ -259,8 +249,6 @@ impl App {
     }
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
 fn flip_frame(mut frame: crate::frame::FramePacket) -> opencv::Result<crate::frame::FramePacket> {
     let mut flipped = core::Mat::default();
     core::flip(&frame.image, &mut flipped, 1)?;
@@ -284,15 +272,12 @@ fn draw_overlay(frame: &mut core::Mat, hands: &[TrackedHand]) -> opencv::Result<
         if lms.len() < 21 { continue; }
 
         let is_right = hand.is_right();
-        let open = hand.is_open_palm();
         let note_names: &[&str; 5] = if is_right { &RIGHT_NAMES } else { &LEFT_NAMES };
 
-        let line_color = if open {
-            core::Scalar::new(70.0, 70.0, 70.0, 0.0)
-        } else if is_right {
-            core::Scalar::new(0.0, 200.0, 255.0, 0.0)   // yellow-white
+        let line_color = if is_right {
+            core::Scalar::new(0.0, 180.0, 255.0, 0.0)
         } else {
-            core::Scalar::new(200.0, 140.0, 60.0, 0.0)   // blue-orange
+            core::Scalar::new(200.0, 130.0, 50.0, 0.0)
         };
 
         for &(a, b) in SKELETON {
@@ -300,33 +285,24 @@ fn draw_overlay(frame: &mut core::Mat, hands: &[TrackedHand]) -> opencv::Result<
             let pb = core::Point::new(lms[b].x as i32, lms[b].y as i32);
             imgproc::line(frame, pa, pb, line_color, 2, imgproc::LINE_AA, 0)?;
         }
-        if open {
-            let wrist = core::Point::new(lms[0].x as i32, lms[0].y as i32 + 24);
-            imgproc::put_text(frame, "MUTE", wrist, imgproc::FONT_HERSHEY_SIMPLEX, 0.7,
-                core::Scalar::new(70.0, 70.0, 70.0, 0.0), 2, imgproc::LINE_AA, false)?;
-            continue;
-        }
 
         for (i, &tip_idx) in TIPS.iter().enumerate() {
             let lm = lms[tip_idx];
             let pt = core::Point::new(lm.x as i32, lm.y as i32);
 
-            let (color, radius) = if hand.extended[i] {
-                if is_right {
-                    (core::Scalar::new(0.0, 255.0, 80.0, 0.0), 9)   // green
-                } else {
-                    (core::Scalar::new(60.0, 200.0, 255.0, 0.0), 9)  // amber
-                }
+            let (color, radius) = if hand.held[i] {
+                if is_right { (core::Scalar::new(0.0, 255.0, 100.0, 0.0), 10) }
+                else        { (core::Scalar::new(80.0, 210.0, 255.0, 0.0), 10) }
             } else {
-                (core::Scalar::new(60.0, 60.0, 60.0, 0.0), 4)
+                (core::Scalar::new(80.0, 80.0, 80.0, 0.0), 5)
             };
 
             imgproc::circle(frame, pt, radius, color, -1, imgproc::LINE_AA, 0)?;
 
-            if hand.extended[i] {
-                let label = core::Point::new(pt.x + 8, pt.y - 8);
+            if hand.held[i] {
+                let label = core::Point::new(pt.x + 10, pt.y - 10);
                 imgproc::put_text(frame, note_names[i], label,
-                    imgproc::FONT_HERSHEY_SIMPLEX, 0.65, color, 2, imgproc::LINE_AA, false)?;
+                    imgproc::FONT_HERSHEY_SIMPLEX, 0.75, color, 2, imgproc::LINE_AA, false)?;
             }
         }
     }

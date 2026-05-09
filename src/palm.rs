@@ -3,8 +3,8 @@ use std::path::Path;
 use opencv::{core, dnn, imgproc, prelude::*};
 
 const INPUT_SIZE: i32 = 192;
-const SCORE_THRESHOLD: f32 = 0.65;
-const NMS_THRESHOLD: f32 = 0.30;
+const SCORE_THRESHOLD: f32 = 0.50; // lower so a second angled hand still passes
+const NMS_THRESHOLD: f32 = 0.50;  // was 0.30 — too aggressive, suppressed 2nd hand
 const TOP_K: i32 = 0;
 
 pub struct PalmDetection {
