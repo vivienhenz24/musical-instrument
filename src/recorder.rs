@@ -3,11 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 
-use opencv::{
-    core::Size,
-    prelude::*,
-    videoio,
-};
+use opencv::{core::Size, prelude::*, videoio};
 
 use crate::frame::FramePacket;
 
@@ -33,7 +29,8 @@ impl RecorderWorker {
     pub fn spawn(output_path: PathBuf, frame_size: Size, fps: f64) -> Self {
         let (command_tx, command_rx) = sync_channel(RECORDER_BUFFER_SIZE);
         let (event_tx, event_rx) = sync_channel(1);
-        let handle = thread::spawn(move || run_recorder(output_path, frame_size, fps, command_rx, event_tx));
+        let handle =
+            thread::spawn(move || run_recorder(output_path, frame_size, fps, command_rx, event_tx));
 
         Self {
             commands: command_tx,
@@ -102,8 +99,9 @@ fn prepare_output_dir(output_path: &Path) -> opencv::Result<()> {
         .parent()
         .ok_or_else(|| opencv::Error::new(0, "invalid output path"))?;
 
-    fs::create_dir_all(parent)
-        .map_err(|err| opencv::Error::new(0, format!("failed to create output directory: {err}")))?;
+    fs::create_dir_all(parent).map_err(|err| {
+        opencv::Error::new(0, format!("failed to create output directory: {err}"))
+    })?;
 
     Ok(())
 }

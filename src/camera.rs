@@ -2,16 +2,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use opencv::{
-    core::Mat,
-    prelude::*,
-    videoio,
-};
+use opencv::{core::Mat, prelude::*, videoio};
 
 use crate::frame::FramePacket;
 
 const CAPTURE_BUFFER_SIZE: usize = 2;
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const EMPTY_FRAME_LOG_INTERVAL: u64 = 60;
 
 #[derive(Clone, Copy)]
 pub struct CameraConfig {
@@ -90,16 +87,27 @@ fn capture_loop(
     event_tx: SyncSender<CaptureEvent>,
     command_rx: Receiver<CaptureCommand>,
 ) -> opencv::Result<()> {
-    let mut camera = videoio::VideoCapture::new(config.device_index, videoio::CAP_ANY)?;
-    if !camera.is_opened()? {
-        return Err(opencv::Error::new(0, "failed to open the default camera"));
-    }
+    eprintln!(
+        "[camera] starting capture device={} requested={}x{}@{}",
+        config.device_index, config.width, config.height, config.fps
+    );
+
+    let mut camera = open_camera(config.device_index)?;
+    let backend_name = camera.get_backend_name()?;
+    eprintln!("[camera] opened backend={backend_name}");
 
     camera.set(videoio::CAP_PROP_FRAME_WIDTH, config.width as f64)?;
     camera.set(videoio::CAP_PROP_FRAME_HEIGHT, config.height as f64)?;
     camera.set(videoio::CAP_PROP_FPS, config.fps)?;
+    eprintln!(
+        "[camera] actual={}x{}@{:.2}",
+        camera.get(videoio::CAP_PROP_FRAME_WIDTH)?,
+        camera.get(videoio::CAP_PROP_FRAME_HEIGHT)?,
+        camera.get(videoio::CAP_PROP_FPS)?
+    );
 
     let mut frame_id = 0_u64;
+    let mut empty_frame_count = 0_u64;
 
     loop {
         match command_rx.recv_timeout(STOP_POLL_INTERVAL) {
@@ -109,9 +117,24 @@ fn capture_loop(
         }
 
         let mut image = Mat::default();
+        if frame_id == 0 && empty_frame_count == 0 {
+            eprintln!("[camera] waiting for first frame");
+        }
         camera.read(&mut image)?;
         if image.empty() {
+            empty_frame_count += 1;
+            if empty_frame_count % EMPTY_FRAME_LOG_INTERVAL == 0 {
+                eprintln!("[camera] still receiving empty frames count={empty_frame_count}");
+            }
             continue;
+        }
+
+        if frame_id == 0 {
+            let size = image.size()?;
+            eprintln!(
+                "[camera] received first frame size={}x{}",
+                size.width, size.height
+            );
         }
 
         let packet = FramePacket::new(frame_id, image);
@@ -127,4 +150,48 @@ fn capture_loop(
     camera.release()?;
     let _ = event_tx.send(CaptureEvent::Ended);
     Ok(())
+}
+
+fn open_camera(device_index: i32) -> opencv::Result<videoio::VideoCapture> {
+    #[cfg(target_os = "macos")]
+    let backends = [videoio::CAP_AVFOUNDATION, videoio::CAP_ANY];
+
+    #[cfg(not(target_os = "macos"))]
+    let backends = [videoio::CAP_ANY];
+
+    let mut last_error = None;
+
+    for backend in backends {
+        eprintln!("[camera] trying backend={}", backend_label(backend));
+        match videoio::VideoCapture::new(device_index, backend) {
+            Ok(camera) => {
+                if camera.is_opened()? {
+                    return Ok(camera);
+                }
+                last_error = Some(opencv::Error::new(
+                    0,
+                    format!("backend {} did not open the camera", backend_label(backend)),
+                ));
+            }
+            Err(error) => {
+                eprintln!(
+                    "[camera] backend={} failed: {}",
+                    backend_label(backend),
+                    error
+                );
+                last_error = Some(error);
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| opencv::Error::new(0, "failed to open the default camera")))
+}
+
+fn backend_label(backend: i32) -> &'static str {
+    match backend {
+        #[cfg(target_os = "macos")]
+        videoio::CAP_AVFOUNDATION => "AVFOUNDATION",
+        videoio::CAP_ANY => "ANY",
+        _ => "UNKNOWN",
+    }
 }

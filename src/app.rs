@@ -1,16 +1,15 @@
 use std::path::PathBuf;
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+use std::time::Duration;
 
-use opencv::{
-    highgui,
-    prelude::*,
-};
+use opencv::{core, highgui, prelude::*};
 
 use crate::camera::{CameraConfig, CaptureCommand, CaptureEvent, CaptureWorker};
 use crate::recorder::{RecorderCommand, RecorderEvent, RecorderWorker};
 
 const WINDOW_NAME: &str = "Camera Preview";
 const OUTPUT_PATH: &str = "recordings/capture.mp4";
+const STARTUP_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct App {
     capture: CaptureWorker,
@@ -28,20 +27,34 @@ impl App {
     }
 
     pub fn run(&mut self) -> opencv::Result<()> {
+        eprintln!("[app] creating preview window");
         highgui::named_window(WINDOW_NAME, highgui::WINDOW_AUTOSIZE)?;
+        eprintln!("[app] waiting for capture events");
 
         loop {
             self.poll_recorder_events()?;
 
-            let event = match self.capture.events.recv() {
+            let event = match self.capture.events.recv_timeout(STARTUP_FRAME_TIMEOUT) {
                 Ok(event) => event,
-                Err(_) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(opencv::Error::new(
+                        0,
+                        "timed out waiting for the first camera frame after 5 seconds",
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             };
 
             match event {
                 CaptureEvent::Frame(frame) => {
+                    let frame = self.flip_frame(frame)?;
+
                     if self.recorder.is_none() {
                         let frame_size = frame.image.size()?;
+                        eprintln!(
+                            "[app] starting recorder output={} size={}x{}",
+                            OUTPUT_PATH, frame_size.width, frame_size.height
+                        );
                         self.recorder = Some(RecorderWorker::spawn(
                             PathBuf::from(OUTPUT_PATH),
                             frame_size,
@@ -81,6 +94,16 @@ impl App {
         }
 
         Ok(())
+    }
+
+    fn flip_frame(
+        &self,
+        mut frame: crate::frame::FramePacket,
+    ) -> opencv::Result<crate::frame::FramePacket> {
+        let mut flipped = opencv::core::Mat::default();
+        core::flip(&frame.image, &mut flipped, 1)?;
+        frame.image = flipped;
+        Ok(frame)
     }
 
     fn poll_recorder_events(&mut self) -> opencv::Result<()> {
